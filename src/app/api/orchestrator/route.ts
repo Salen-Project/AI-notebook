@@ -134,14 +134,14 @@ const OrchestratorPlanSchema = z.object({
 });
 
 // ============================================
-// LANGCHAIN MODEL INITIALIZATION (Google Gemini)
+// LANGCHAIN MODEL INITIALIZATION (Claude Haiku 4.5)
 // ============================================
 
-const model = new ChatGoogleGenerativeAI({
-  model: 'gemini-2.0-flash',
+const model = new ChatAnthropic({
+  modelName: 'claude-3-5-haiku-latest',
   temperature: 0.3,
-  maxOutputTokens: 2048,
-  apiKey: process.env.GOOGLE_API_KEY,
+  maxTokens: 2048,
+  anthropicApiKey: process.env.ANTHROPIC_API_KEY,
 });
 
 // Create structured output model
