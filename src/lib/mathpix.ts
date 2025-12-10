@@ -20,18 +20,28 @@ export type OcrResult = {
 /**
  * Export the current page as a canvas element.
  * Returns both the canvas and the bounds info for coordinate conversion.
- * Excludes AI-generated shapes to avoid canvas tainting from external fonts.
+ *
+ * IMPORTANT: This now includes ALL shapes (including AI-generated latex labels).
+ * We strip external font references to prevent canvas tainting.
+ * This allows OCR to see the rendered text from AI labels.
  */
 export async function exportCurrentPageAsCanvas(editor: Editor): Promise<{
   canvas: HTMLCanvasElement;
   bounds: { minX: number; minY: number; width: number; height: number };
 }> {
-  // Get all shapes on the current page, excluding AI-generated shapes
-  // AI shapes (especially LaTeX) can cause canvas tainting due to external fonts
+  // Get ALL shapes on the current page (including AI-generated shapes)
+  // We include AI shapes so OCR can see rendered latex labels
   const allShapes = editor.getCurrentPageShapes();
+
+  // Filter to only relevant shape types (exclude decorative AI annotations like highlights)
+  const excludedAiPrefixes = ['ai-highlight', 'ai-arrow', 'ai-circle', 'ai-underline', 'ai-box', 'ai-region'];
   const shapes = allShapes.filter(shape => {
-    const meta = shape.meta as { source?: string } | undefined;
-    return meta?.source !== 'ai';
+    const shapeId = shape.id as string;
+    // Exclude decorative AI annotations but KEEP ai-latex labels
+    for (const prefix of excludedAiPrefixes) {
+      if (shapeId.includes(prefix)) return false;
+    }
+    return true;
   });
 
   if (shapes.length === 0) {
@@ -61,8 +71,10 @@ export async function exportCurrentPageAsCanvas(editor: Editor): Promise<{
     height: maxY - minY,
   };
 
-  // Get the shape IDs (excluding AI shapes)
+  // Get all shape IDs (including ai-latex labels)
   const shapeIds = shapes.map(s => s.id);
+
+  console.log(`[Canvas Export] Exporting ${shapeIds.length} shapes (including AI labels)`);
 
   // Use tldraw's getSvgString to get SVG of all shapes
   const svgResult = await editor.getSvgString(shapeIds, {
@@ -75,9 +87,9 @@ export async function exportCurrentPageAsCanvas(editor: Editor): Promise<{
   }
 
   let { svg, width, height } = svgResult;
-  
+
   // Remove external font references that cause canvas tainting
-  // This regex removes @font-face rules and href attributes pointing to external URLs
+  // This strips @font-face rules and external href/xlink:href URLs
   svg = svg.replace(/@font-face\s*\{[^}]*\}/g, '');
   svg = svg.replace(/href="https?:\/\/[^"]*"/g, 'href=""');
   svg = svg.replace(/xlink:href="https?:\/\/[^"]*"/g, 'xlink:href=""');
@@ -271,7 +283,8 @@ const MIN_BLOCK_HEIGHT = 10;
 
 // Confidence threshold below which Mathpix results are considered unreliable
 // and we should fall back to Gemini OCR
-const LOW_CONFIDENCE_THRESHOLD = 0.4;
+// Lowered to 0.25 to allow chemistry formulas which may have lower confidence
+const LOW_CONFIDENCE_THRESHOLD = 0.25;
 
 /**
  * Call Gemini Vision API to describe visual content (graphs/charts).
@@ -341,10 +354,42 @@ async function getOcrFromGemini(imageDataUrl: string): Promise<{
 }
 
 /**
+ * Check if Mathpix result looks like it might be from a graph (axis labels, coordinates).
+ * This helps us decide whether to also run visual description.
+ */
+function looksLikeGraphLabels(latex: string): boolean {
+  // Graph indicators:
+  // - Very short result (just numbers like "1 2 3" or "x y")
+  // - Only contains numbers, variables (x, y), and basic operators
+  // - Contains axis-like patterns
+  const trimmed = latex.trim();
+
+  // If it's very short (less than 20 chars) and mostly numbers/variables
+  if (trimmed.length < 20) {
+    // Check if it's just simple numbers/letters that look like axis labels
+    const cleaned = trimmed.replace(/[\\{}\s,.-]/g, '');
+    const isSimple = /^[0-9xyXY]+$/.test(cleaned);
+    if (isSimple) return true;
+  }
+
+  // Check for patterns like "0 1 2 3" or "-1 0 1 2" (axis tick labels)
+  const axisPattern = /^[-\d\s\\,]+$/;
+  if (axisPattern.test(trimmed)) return true;
+
+  // Check for coordinate patterns like "(0,0)" or "x" "y" axis labels
+  if (/^\(?[xy]\)?$/i.test(trimmed) || /^\(?\s*-?\d+\s*,\s*-?\d+\s*\)?$/.test(trimmed)) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
  * Run OCR for a single block by cropping it from the source canvas.
  * First tries Mathpix for math recognition.
  * If Mathpix has very low confidence, falls back to Gemini 2.5 Flash Lite for OCR.
- * If Mathpix fails to extract LaTeX entirely, falls back to Gemini for visual description.
+ * If Mathpix fails to extract LaTeX entirely OR the result looks like graph axis labels,
+ * also runs Gemini visual description to get the graph equation.
  */
 export async function runMathpixOcrForBlock(
   sourceCanvas: HTMLCanvasElement,
@@ -403,6 +448,24 @@ export async function runMathpixOcrForBlock(
         }
       }
 
+      // Check if the result looks like graph axis labels
+      // If so, also get visual description to capture the graph equation
+      if (looksLikeGraphLabels(mathpixResult.latex)) {
+        console.log(`[OCR] Block ${block.id}: Mathpix result looks like graph axis labels ("${mathpixResult.latex}"), getting visual description...`);
+
+        const geminiVisualResult = await getVisualDescriptionFromGemini(croppedDataUrl);
+
+        if (geminiVisualResult.description) {
+          console.log(`[OCR] Block ${block.id}: Got graph description with equation`);
+          return {
+            latex: undefined, // Don't use the axis labels as the main content
+            confidence: 0,
+            contentType: 'visual',
+            visualDescription: geminiVisualResult.description,
+          };
+        }
+      }
+
       // Confidence is acceptable, return Mathpix result
       console.log(`[OCR] Block ${block.id}: Mathpix succeeded with LaTeX (confidence: ${confidence.toFixed(2)})`);
       return {
@@ -411,27 +474,42 @@ export async function runMathpixOcrForBlock(
       };
     }
 
-    // If Mathpix failed or returned no LaTeX, this might be a visual (graph/chart)
-    // Check if this was a "soft" failure (content not found, geometry problems, etc.)
+    // If Mathpix failed or returned no LaTeX, try Gemini OCR first
+    // Chemistry formulas with arrows may trigger "geometry problems" in Mathpix
+    // but Gemini can often recognize them correctly
     const isSoftFailure = mathpixResult.info && !mathpixResult.error;
 
     if (isSoftFailure || !mathpixResult.latex) {
-      console.log(`[OCR] Block ${block.id}: Mathpix couldn't extract LaTeX, trying Gemini for visual description...`);
+      console.log(`[OCR] Block ${block.id}: Mathpix couldn't extract LaTeX (${mathpixResult.info || 'no result'}), trying Gemini OCR...`);
 
-      // Fall back to Gemini for visual description
-      const geminiResult = await getVisualDescriptionFromGemini(croppedDataUrl);
+      // First, try Gemini OCR - it can handle chemistry and other formulas
+      const geminiOcrResult = await getOcrFromGemini(croppedDataUrl);
 
-      if (geminiResult.description) {
+      if (geminiOcrResult.latex && geminiOcrResult.latex.trim().length > 0) {
+        console.log(`[OCR] Block ${block.id}: Gemini OCR succeeded`);
+        return {
+          latex: geminiOcrResult.latex,
+          confidence: 0.7,
+          contentType: 'math',
+          info: 'Gemini OCR (Mathpix failed)',
+        };
+      }
+
+      // If Gemini OCR also failed, fall back to visual description
+      console.log(`[OCR] Block ${block.id}: Gemini OCR failed, trying visual description...`);
+      const geminiVisualResult = await getVisualDescriptionFromGemini(croppedDataUrl);
+
+      if (geminiVisualResult.description) {
         console.log(`[OCR] Block ${block.id}: Gemini succeeded with visual description`);
         return {
           latex: undefined,
           confidence: 0,
           contentType: 'visual',
-          visualDescription: geminiResult.description,
+          visualDescription: geminiVisualResult.description,
         };
       } else {
-        // Both Mathpix and Gemini failed
-        console.log(`[OCR] Block ${block.id}: Both Mathpix and Gemini failed`);
+        // Both Mathpix and Gemini failed completely
+        console.log(`[OCR] Block ${block.id}: All OCR methods failed`);
         return {
           latex: undefined,
           confidence: 0,

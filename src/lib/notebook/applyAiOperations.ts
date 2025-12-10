@@ -267,23 +267,22 @@ function createHighlightShape(
   const id = generateAiShapeId('highlight');
   const { x, y, w, h } = element.bounds;
 
-  // Create a bright yellow highlight rectangle
-  // Using 'solid' fill with 'orange' color for more visibility
-  // (tldraw's 'yellow' is quite pale, orange gives a better highlighter effect)
+  // Create a highlight rectangle
+  // Note: tldraw geo shapes always have a stroke, but with 'solid' fill
+  // the fill color will match the stroke, making it less noticeable
   editor.createShape({
     id,
     type: 'geo',
     x: x - padding,
     y: y - padding,
-    opacity: 0.5, // 50% opacity - visible but see-through
+    opacity: 0.9,
     props: {
       geo: 'rectangle',
       w: w + padding * 2,
       h: h + padding * 2,
-      fill: 'solid', // Solid colored fill
-      color: 'orange', // Orange is more visible than yellow in tldraw
+      fill: 'solid',
+      color: 'violet',
       size: 's',
-      dash: 'solid',
     },
     meta: {
       source: 'ai',

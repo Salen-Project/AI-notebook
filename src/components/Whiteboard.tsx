@@ -37,8 +37,11 @@ import {
   runMathpixOcrForBlock,
 } from '@/lib/mathpix';
 import { LatexLabel } from './LatexLabel';
-import { AiPromptBar } from './AiPromptBar';
-import { LatexShapeUtil } from '@/lib/shapes/LatexShapeUtil';
+import { LatexShapeUtil, LatexShape } from '@/lib/shapes/LatexShapeUtil';
+import { TLShapeId } from 'tldraw';
+import { useOrchestrator } from '@/lib/useOrchestrator';
+import { useAssemblySTT } from '@/lib/useAssemblySTT';
+import { useCartesiaTTS } from '@/lib/useCartesiaTTS';
 
 // ============================================
 // PAGE CONFIGURATION
@@ -1209,14 +1212,78 @@ const components: TLComponents = {
 };
 
 // ============================================
+// HELPER: EXTRACT LATEX TEXT FROM BLOCK WITH POSITION INFO
+// ============================================
+/**
+ * Extract text directly from any latex shapes in a block.
+ * Returns the text AND the average Y position so we can order content correctly.
+ */
+function extractLatexTextFromBlock(editor: Editor, block: Block): {
+  text: string | null;
+  avgY: number;
+} {
+  const latexItems: { text: string; y: number }[] = [];
+
+  for (const shapeId of block.shapeIds) {
+    const shape = editor.getShape(shapeId as TLShapeId);
+    if (shape && shape.type === 'latex') {
+      const latexShape = shape as LatexShape;
+      if (latexShape.props.text) {
+        latexItems.push({
+          text: latexShape.props.text,
+          y: latexShape.y,
+        });
+      }
+    }
+  }
+
+  if (latexItems.length === 0) {
+    return { text: null, avgY: 0 };
+  }
+
+  // Sort by Y position (top to bottom) and join
+  latexItems.sort((a, b) => a.y - b.y);
+  const text = latexItems.map(item => item.text).join(' \\\\ ');
+  const avgY = latexItems.reduce((sum, item) => sum + item.y, 0) / latexItems.length;
+
+  return { text, avgY };
+}
+
+/**
+ * Calculate the average Y position of non-latex shapes in a block.
+ * Used to determine ordering of OCR text vs latex text.
+ */
+function getAverageYOfNonLatexShapes(editor: Editor, block: Block): number {
+  let sumY = 0;
+  let count = 0;
+
+  for (const shapeId of block.shapeIds) {
+    const shape = editor.getShape(shapeId as TLShapeId);
+    if (shape && shape.type !== 'latex') {
+      // Use the shape's Y position (or center if we can get bounds)
+      const bounds = editor.getShapePageBounds(shape.id);
+      if (bounds) {
+        sumY += bounds.y + bounds.h / 2; // Use center Y
+        count++;
+      }
+    }
+  }
+
+  return count > 0 ? sumY / count : block.bbox.y1; // Fallback to block top
+}
+
+// ============================================
 // MAIN WHITEBOARD COMPONENT
 // ============================================
 export default function Whiteboard() {
   const [editor, setEditor] = useState<Editor | null>(null);
   const { blocks, setBlocks, blocksRef } = useBlockParser(editor);
   const [isOcrRunning, setIsOcrRunning] = useState(false);
+  const drawingTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const lastOcrBlockCountRef = useRef(0);
+  const [showVoiceHint, setShowVoiceHint] = useState(false);
 
-  // OCR click handler - processes blocks with state 'changed'
+  // OCR handler - processes blocks with state 'changed'
   // Uses Mathpix for math, Gemini for visuals (graphs/charts)
   const handleOcrClick = useCallback(async () => {
     if (!editor || isOcrRunning) return;
@@ -1265,32 +1332,75 @@ export default function Whiteboard() {
         console.log(`[OCR] Processing block ${block.id}...`);
 
         try {
-          // Mathpix handles math, falls back to Gemini for visuals
+          // STEP 1: Extract text directly from any latex shapes in this block
+          // This is more reliable than OCR for AI-generated content
+          const latexExtract = extractLatexTextFromBlock(editor, block);
+          if (latexExtract.text) {
+            console.log(`[OCR] Block ${block.id} contains latex shapes at Y=${latexExtract.avgY.toFixed(0)}:`, latexExtract.text.substring(0, 50));
+          }
+
+          // STEP 2: Run OCR on the block (for hand-drawn content)
           const result = await runMathpixOcrForBlock(canvas, block, bounds);
+
+          // STEP 3: Combine latex shape text with OCR result, respecting spatial order
+          let finalText = result.latex;
+          if (latexExtract.text && result.latex) {
+            // Block has both latex shapes AND recognized hand-drawn content
+            // Determine order based on Y positions (smaller Y = higher on screen = first)
+            const nonLatexAvgY = getAverageYOfNonLatexShapes(editor, block);
+
+            if (nonLatexAvgY < latexExtract.avgY) {
+              // Hand-drawn content is ABOVE latex shapes
+              finalText = `${result.latex} \\\\ ${latexExtract.text}`;
+              console.log(`[OCR] Block ${block.id} - hand-drawn (Y=${nonLatexAvgY.toFixed(0)}) above latex (Y=${latexExtract.avgY.toFixed(0)})`);
+            } else {
+              // Latex shapes are ABOVE hand-drawn content
+              finalText = `${latexExtract.text} \\\\ ${result.latex}`;
+              console.log(`[OCR] Block ${block.id} - latex (Y=${latexExtract.avgY.toFixed(0)}) above hand-drawn (Y=${nonLatexAvgY.toFixed(0)})`);
+            }
+            console.log(`[OCR] Block ${block.id} - combined:`, finalText.substring(0, 80));
+          } else if (latexExtract.text && !result.latex) {
+            // Block only has latex shapes, no hand-drawn content recognized
+            finalText = latexExtract.text;
+          }
 
           const updated: Block = {
             ...block,
             state: 'old',
-            ocrText: result.latex ?? block.ocrText,
-            ocrConfidence: result.confidence ?? block.ocrConfidence,
-            lastOcrVersion: (result.latex || result.visualDescription) ? block.version : block.lastOcrVersion,
-            contentType: result.contentType ?? block.contentType,
+            ocrText: finalText ?? block.ocrText,
+            ocrConfidence: result.confidence ?? (latexExtract.text ? 1.0 : block.ocrConfidence),
+            lastOcrVersion: (finalText || result.visualDescription) ? block.version : block.lastOcrVersion,
+            contentType: finalText ? 'math' : (result.contentType ?? block.contentType),
             visualDescription: result.visualDescription ?? block.visualDescription,
           };
 
-          if (result.error) {
+          if (result.error && !latexExtract.text) {
             console.warn(`[OCR] Error for block ${block.id}:`, result.error);
-          } else if (result.contentType === 'visual') {
+          } else if (result.contentType === 'visual' && !latexExtract.text) {
             console.log(`[OCR] Block ${block.id} - visual:`, result.visualDescription?.substring(0, 50) + '...');
-          } else if (result.latex) {
-            console.log(`[OCR] Block ${block.id} - math:`, result.latex);
+          } else if (finalText) {
+            console.log(`[OCR] Block ${block.id} - math:`, finalText.substring(0, 80));
           }
 
           blockUpdates.set(block.id, updated);
         } catch (blockError) {
           console.warn(`[OCR] Failed to process block ${block.id}:`, blockError);
-          // Mark block as old even if OCR failed
-          blockUpdates.set(block.id, { ...block, state: 'old' });
+
+          // Even if OCR failed, try to extract latex shape text
+          const latexExtract = extractLatexTextFromBlock(editor, block);
+          if (latexExtract.text) {
+            console.log(`[OCR] Block ${block.id} - using latex shape text as fallback:`, latexExtract.text);
+            blockUpdates.set(block.id, {
+              ...block,
+              state: 'old',
+              ocrText: latexExtract.text,
+              ocrConfidence: 1.0,
+              contentType: 'math',
+            });
+          } else {
+            // Mark block as old even if OCR failed
+            blockUpdates.set(block.id, { ...block, state: 'old' });
+          }
         }
       }
 
@@ -1309,9 +1419,102 @@ export default function Whiteboard() {
     }
   }, [editor, isOcrRunning, blocksRef, setBlocks]);
 
+  // Initialize TTS (Text-to-Speech) for AI responses
+  const tts = useCartesiaTTS({
+    onStart: () => console.log('[TTS] Speaking started'),
+    onEnd: () => console.log('[TTS] Speaking ended'),
+    onError: (error) => console.error('[TTS] Error:', error),
+  });
+
+  // Initialize the AI orchestrator - connect TTS for AI responses
+  const orchestrator = useOrchestrator({
+    editor,
+    blocks,
+    onRunOcr: handleOcrClick,
+    onSpeak: (text, language) => {
+      console.log('[Whiteboard] AI speaking:', text);
+      tts.speak(text);
+    },
+    enabled: true,
+  });
+
+  // Initialize voice input (STT) - connected to orchestrator
+  const stt = useAssemblySTT({
+    onTranscript: (text, isFinal) => {
+      if (isFinal && text.trim()) {
+        console.log('[Whiteboard] Voice command received:', text);
+        // Send to orchestrator for processing
+        orchestrator.processVoiceInput(text);
+      }
+    },
+    onError: (error) => {
+      console.error('[Whiteboard] STT error:', error);
+    },
+  });
+
+  // Toggle voice listening
+  const toggleVoice = useCallback(() => {
+    if (stt.isListening) {
+      stt.stopListening();
+    } else {
+      stt.startListening();
+      // Show hint for first-time users
+      setShowVoiceHint(true);
+      setTimeout(() => setShowVoiceHint(false), 5000);
+    }
+  }, [stt]);
+
+  // Auto-run OCR when blocks change (with debounce)
+  useEffect(() => {
+    const changedBlocks = blocks.filter(b => b.state === 'changed');
+    if (changedBlocks.length === 0 || isOcrRunning) return;
+
+    // Debounce: wait 2 seconds after last change before auto-running OCR
+    if (drawingTimeoutRef.current) {
+      clearTimeout(drawingTimeoutRef.current);
+    }
+
+    drawingTimeoutRef.current = setTimeout(() => {
+      console.log('[Whiteboard] Auto-running OCR for', changedBlocks.length, 'changed blocks');
+      handleOcrClick();
+    }, 2000);
+
+    return () => {
+      if (drawingTimeoutRef.current) {
+        clearTimeout(drawingTimeoutRef.current);
+      }
+    };
+  }, [blocks, isOcrRunning, handleOcrClick]);
+
+  // Track recognized content (for debugging/logging)
+  useEffect(() => {
+    const recognizedBlocks = blocks.filter(b => b.state === 'old' && (b.ocrText || b.visualDescription));
+    const newRecognizedCount = recognizedBlocks.length;
+
+    // Only log if we have new recognized blocks
+    if (newRecognizedCount > lastOcrBlockCountRef.current && !isOcrRunning) {
+      lastOcrBlockCountRef.current = newRecognizedCount;
+
+      // Build a summary of what was recognized
+      const summary = recognizedBlocks.map((b, i) => {
+        const content = b.ocrText || b.visualDescription || '';
+        return `B${i + 1}: ${content.substring(0, 50)}${content.length > 50 ? '...' : ''}`;
+      }).join('; ');
+
+      console.log('[Whiteboard] Content recognized:', summary);
+      console.log('[Whiteboard] Ready for voice commands. Click mic button and speak.');
+    }
+  }, [blocks, isOcrRunning]);
+
+  // Expose orchestrator to window for debugging
+  useEffect(() => {
+    (window as any).orchestrator = orchestrator;
+    (window as any).stt = stt;
+  }, [orchestrator, stt]);
+
   const handleMount = useCallback((ed: Editor) => {
     setEditor(ed);
-    
+
     // Expose editor to window for debugging
     (window as any).editor = ed;
 
@@ -1379,16 +1582,43 @@ export default function Whiteboard() {
           newY = TOP_MARGIN * zoom;
         }
 
-        // === Horizontal constraint: ALWAYS keep notebook centered ===
+        // === Horizontal constraint ===
         // In tldraw, screen coordinates are: screenX = (pageX + camera.x) * zoom
         // To center pageX=0 at screen center: viewportWidth/2 = (0 + camera.x) * zoom
         // Solving for camera.x: camera.x = viewportWidth / (2 * zoom)
+        
+        const notebookScreenWidth = PAGE_WIDTH * zoom;
         const centeredCameraX = viewportBounds.width / (2 * zoom);
+        
+        let newX = next.x;
+        
+        if (notebookScreenWidth <= viewportBounds.width) {
+          // Notebook fits in viewport (gray areas visible) - center it
+          newX = centeredCameraX;
+        } else {
+          // Notebook is wider than viewport (zoomed in) - allow scrolling with constraints
+          // The visible page range at any camera position is:
+          //   left edge of viewport shows: pageX = -camera.x
+          //   right edge of viewport shows: pageX = viewportWidth/zoom - camera.x
+          // 
+          // Constraints:
+          //   - Left edge should not show past NOTEBOOK_LEFT (-PAGE_WIDTH/2)
+          //   - Right edge should not show past NOTEBOOK_RIGHT (PAGE_WIDTH/2)
+          //
+          // For left edge: -camera.x >= -PAGE_WIDTH/2, so camera.x <= PAGE_WIDTH/2
+          // For right edge: viewportWidth/zoom - camera.x <= PAGE_WIDTH/2
+          //                 camera.x >= viewportWidth/zoom - PAGE_WIDTH/2
+          
+          const minX = viewportBounds.width / zoom - PAGE_WIDTH / 2;
+          const maxX = PAGE_WIDTH / 2;
+          
+          // Allow panning within the notebook bounds
+          newX = Math.max(minX, Math.min(maxX, next.x));
+        }
 
-        // Always return modified camera with centered X
         return {
           ...next,
-          x: centeredCameraX, // ALWAYS center horizontally
+          x: newX,
           y: newY,
           z: zoom,
         };
@@ -1513,49 +1743,201 @@ export default function Whiteboard() {
         }}
       />
 
-      {/* OCR Button */}
+      {/* Voice Control Button - Top Left */}
       <button
-        onClick={handleOcrClick}
-        disabled={isOcrRunning || !editor}
-        className="absolute top-2 right-3 z-50"
+        onClick={toggleVoice}
+        disabled={!stt.isSupported}
+        className="absolute top-3 left-3 z-50"
         style={{
-          padding: '6px 12px',
-          background: isOcrRunning ? '#6b7280' : '#3b82f6',
-          color: 'white',
+          width: '48px',
+          height: '48px',
+          borderRadius: '50%',
           border: 'none',
-          borderRadius: '6px',
-          cursor: isOcrRunning ? 'not-allowed' : 'pointer',
-          fontSize: '12px',
-          fontWeight: 500,
-          boxShadow: '0 2px 6px rgba(0,0,0,0.12)',
+          background: stt.isListening
+            ? 'linear-gradient(135deg, #ef4444, #dc2626)'
+            : 'linear-gradient(135deg, #6366f1, #8b5cf6)',
+          color: 'white',
+          cursor: stt.isSupported ? 'pointer' : 'not-allowed',
+          boxShadow: stt.isListening
+            ? '0 0 20px rgba(239, 68, 68, 0.5)'
+            : '0 4px 12px rgba(99, 102, 241, 0.3)',
           display: 'flex',
           alignItems: 'center',
-          gap: '5px',
-          transition: 'background 0.2s',
+          justifyContent: 'center',
+          transition: 'all 0.3s ease',
+          animation: stt.isListening ? 'pulse-ring 1.5s infinite' : 'none',
         }}
-        title="Run OCR on all detected blocks"
+        title={stt.isListening ? 'Stop listening' : 'Start voice command'}
       >
-        {isOcrRunning ? (
-          <>
-            <svg className="animate-spin" width="14" height="14" viewBox="0 0 24 24" fill="none">
-              <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" strokeOpacity="0.3" />
-              <path d="M12 2a10 10 0 0 1 10 10" stroke="currentColor" strokeWidth="3" strokeLinecap="round" />
-            </svg>
-            Processing...
-          </>
+        {stt.isListening ? (
+          // Stop icon
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+            <rect x="6" y="6" width="12" height="12" rx="2" />
+          </svg>
         ) : (
-          <>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <rect x="3" y="3" width="18" height="18" rx="2" />
-              <path d="M7 7h3v3H7zM14 7h3v3h-3zM7 14h3v3H7zM14 14h3v3h-3z" />
-            </svg>
-            OCR
-          </>
+          // Microphone icon
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+            <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+            <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+            <line x1="12" y1="19" x2="12" y2="23" />
+            <line x1="8" y1="23" x2="16" y2="23" />
+          </svg>
         )}
       </button>
 
-      {/* AI Prompt Bar */}
-      <AiPromptBar editor={editor} blocks={blocks} onRunOcr={handleOcrClick} />
+      {/* Voice Listening Indicator */}
+      {stt.isListening && (
+        <div
+          className="absolute top-3 left-16 z-50"
+          style={{
+            background: 'rgba(0, 0, 0, 0.85)',
+            color: 'white',
+            padding: '8px 16px',
+            borderRadius: '8px',
+            fontSize: '13px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            maxWidth: '300px',
+          }}
+        >
+          <div
+            style={{
+              width: '8px',
+              height: '8px',
+              borderRadius: '50%',
+              background: '#ef4444',
+              animation: 'pulse 1s infinite',
+            }}
+          />
+          <span>
+            {stt.interimTranscript || 'Listening... say a command'}
+          </span>
+        </div>
+      )}
+
+      {/* Voice Hint - First time user guidance */}
+      {showVoiceHint && !stt.interimTranscript && (
+        <div
+          className="absolute top-16 left-3 z-50"
+          style={{
+            background: 'rgba(99, 102, 241, 0.95)',
+            color: 'white',
+            padding: '12px 16px',
+            borderRadius: '8px',
+            fontSize: '12px',
+            maxWidth: '250px',
+            boxShadow: '0 4px 12px rgba(0, 0, 0, 0.15)',
+          }}
+        >
+          <p style={{ fontWeight: 600, marginBottom: '6px' }}>Try saying:</p>
+          <ul style={{ margin: 0, paddingLeft: '16px', opacity: 0.9 }}>
+            <li>"Circle the answer"</li>
+            <li>"Underline the equation"</li>
+            <li>"Draw an arrow from B1 to B2"</li>
+            <li>"Solve this equation"</li>
+          </ul>
+        </div>
+      )}
+
+      {/* AI Orchestrator Status Indicator - Bottom Right */}
+      <div
+        className="absolute bottom-4 right-4 z-50"
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: '8px',
+          padding: '8px 14px',
+          background: 'rgba(255, 255, 255, 0.95)',
+          backdropFilter: 'blur(8px)',
+          borderRadius: '20px',
+          boxShadow: '0 2px 12px rgba(0, 0, 0, 0.1)',
+          fontSize: '12px',
+          color: '#444',
+        }}
+      >
+        {/* AI Status Dot */}
+        <div
+          style={{
+            width: '10px',
+            height: '10px',
+            borderRadius: '50%',
+            background: orchestrator.isProcessing
+              ? '#f59e0b'
+              : isOcrRunning
+              ? '#3b82f6'
+              : stt.isListening
+              ? '#ef4444'
+              : '#22c55e',
+            animation: (orchestrator.isProcessing || isOcrRunning || stt.isListening)
+              ? 'pulse 1.5s infinite'
+              : 'none',
+            boxShadow: orchestrator.isProcessing
+              ? '0 0 8px rgba(245, 158, 11, 0.5)'
+              : isOcrRunning
+              ? '0 0 8px rgba(59, 130, 246, 0.5)'
+              : stt.isListening
+              ? '0 0 8px rgba(239, 68, 68, 0.5)'
+              : '0 0 8px rgba(34, 197, 94, 0.3)',
+          }}
+        />
+        <span style={{ fontWeight: 500 }}>
+          {orchestrator.isProcessing
+            ? 'AI thinking...'
+            : isOcrRunning
+            ? 'Recognizing...'
+            : stt.isListening
+            ? 'Listening...'
+            : 'AI ready'}
+        </span>
+
+        {/* Show last intent if available */}
+        {orchestrator.lastIntent && !orchestrator.isProcessing && !stt.isListening && (
+          <span style={{ opacity: 0.6, fontSize: '11px' }}>
+            • {orchestrator.lastIntent.substring(0, 25)}
+            {orchestrator.lastIntent.length > 25 ? '...' : ''}
+          </span>
+        )}
+      </div>
+
+      {/* Clarification Dialog - Shows when orchestrator needs user input */}
+      {orchestrator.pendingClarification && (
+        <div
+          className="absolute top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2 z-50"
+          style={{
+            background: 'white',
+            borderRadius: '12px',
+            boxShadow: '0 4px 24px rgba(0, 0, 0, 0.15)',
+            padding: '20px 24px',
+            maxWidth: '400px',
+            textAlign: 'center',
+          }}
+        >
+          <p style={{ fontSize: '14px', color: '#333', marginBottom: '16px' }}>
+            {orchestrator.pendingClarification.question}
+          </p>
+          {orchestrator.pendingClarification.options && (
+            <div style={{ display: 'flex', gap: '8px', justifyContent: 'center', flexWrap: 'wrap' }}>
+              {orchestrator.pendingClarification.options.map((option) => (
+                <button
+                  key={option}
+                  onClick={() => orchestrator.answerClarification(option)}
+                  style={{
+                    padding: '8px 16px',
+                    borderRadius: '6px',
+                    border: '1px solid #e0e0e0',
+                    background: 'white',
+                    cursor: 'pointer',
+                    fontSize: '13px',
+                  }}
+                >
+                  {option}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Block visualization overlay */}
       {editor && (
@@ -1564,6 +1946,19 @@ export default function Whiteboard() {
           <OcrOverlayRenderer editor={editor} blocks={blocks} />
         </div>
       )}
+
+      {/* CSS for animations */}
+      <style jsx>{`
+        @keyframes pulse {
+          0%, 100% { opacity: 1; }
+          50% { opacity: 0.5; }
+        }
+        @keyframes pulse-ring {
+          0% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.7); }
+          70% { box-shadow: 0 0 0 15px rgba(239, 68, 68, 0); }
+          100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0); }
+        }
+      `}</style>
     </div>
   );
 }
